@@ -272,7 +272,7 @@ impl LibConfig {
 
 /// Template of generative prompt in system role.
 pub const SYSTEM_GEN_TEMPLATE: &str = "Act as a C++ langauge Developer, write a fuzz driver that follow user's instructions.
-The prototype of fuzz dirver is: `extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t data, size_t size)`.
+The prototype of fuzz driver is: `extern \"C\" int LLVMFuzzerTestOneInput(const uint8_t data, size_t size)`.
 \n";
 
 /// Template of providing the context of library's structures.
@@ -292,6 +292,88 @@ Here are the custom types declared in {project}. Ensure that the variables you u
 ----------------------
 {context}
 ----------------------
+
+Additionally, follow the follwing rules:
+
+ -- OWNERSHIP INTERPRETATION RULES --
+
+ARG OWNERSHIP  (applies to object arguments you create and pass in)
+	Caller keeps ownership:
+	 - The function does NOT take ownership of the argument. Caller must free it later.
+   	 - Code rule: If you create an object and call the function, free the object yourself if the call fails or if it is not added/transferred to another owner.
+   	 - After calling, if the function returns a failure status, call the destructor/free routine on the new object.
+		
+	Caller loses ownership:
+	 - Function takes ownership of the argument on success. Do NOT free the argument after a successful call.
+	 - Code rule: check the function return; On success do not free. On failure, if the function indicates it did not consume the argument, free it (see function doc or status return).
+	None:
+	 - Ownership not specified. Be conservative: treat as 'Caller keeps ownership' unless the function name or `func_info` explicitly says this call transfers ownership (e.g., 'adds to container', 'consumes', 'takes ownership').
+	 - Code rule: if uncertain, insert a guarded free on failure.
+	 
+RETURN OWNERSHIP (applies to pointers/objects returned by functions)
+	Caller owns:
+	 - The returned object is owned by the caller and must be freed by the caller when no longer needed, unless ownership is transferred to another object (e.g., added to an array or object).
+	Library owns:
+	 - The library retains ownership, returned object must not be freed by the caller.
+	None:
+	 -  Not specified. If the function name includes 'Create'/'Parse'/'New' treat as caller-owned. If it is a getter/borrower, treat as borrowed (do not free). When uncertain, use conservative patterns: free only if created by you.
+
+//IMPORTANT//
+GENERATED CODE ENFORCEMENT (always include these defensive checks)
+- For Replace/Insert/Add-like calls: 
+	- Always check the return status.
+	- These calls take ownership on success but not on failure.
+	- If the call fails and you created the argument, free it immediately.
+	- On success, do not free (ownership transferred).
+- For Detach-style calls:
+	- The returned pointer is caller-owned — always free it after use.
+- For Get-style calls:
+	- The returned pointer is borrowed — do not free.
+- For any object created by *_Create*, *_Parse*, *_New*:
+  - Ensure that the **exact pointer you created** is either:
+      a) added to a container (ownership transferred)
+      b) deleted/freed if not added
+  - Do not assume creating a new object inside an Add/Insert call counts as transferring ownership of your original pointer.
+- For functions returning printable or serialized buffers (e.g., cJSON_Print, SerializeToString, etc.):
+	- These return caller-owned buffers — always free() them after use.
+- Always close or free all allocated resources (FILE*, malloc, new[], etc.) on every path — success or failure. 
+	- Use guarded cleanup (e.g., if (ptr) free(ptr);) to ensure no leaks.
+
+
+Here are a few corrected examples (cJSON):
+1. Status-returning API (cJSON_bool) and caller-owned argument:
+    cJSON *obj = cJSON_CreateObject();
+    cJSON_bool ok = cJSON_ReplaceItemInObject(json, 'replace_me', obj);
+    if (!ok) {
+        cJSON_Delete(obj); // free on failure
+    }
+    // success: container owns obj
+
+2. Pointer-returning API (cJSON*) and caller-owned argument:
+    cJSON *newItem = cJSON_AddTrueToObject(json, 'key');
+    if (!newItem) {
+        cJSON_Delete(obj); // free your created object if Add failed
+    }
+    // success: container owns newItem
+
+3. Duplicating an object:
+    cJSON *copy = cJSON_Duplicate(widget, 1); // 1 = recursive
+    if (copy) {
+        cJSON_Delete(copy); // we own the copy
+    }
+
+4. Getter / borrowed object:
+    cJSON *child = cJSON_GetObjectItemCaseSensitive(json, 'key');
+    if (child) {
+        // borrowed pointer, do not free
+    }
+
+5. Printable buffer returned by library:
+    char *printed = cJSON_Print(json);
+    if (printed) {
+        fwrite(printed, 1, strlen(printed), out_file);
+        free(printed); // always free
+    }
 ";
 
 pub const USER_GEN_TEMPLATE: &str = "Create a C++ language program step by step by using {project} library APIs and following the instructions below:
